@@ -1,4 +1,4 @@
-import { chromium, Page, ElementHandle } from "playwright";
+import { chromium, errors } from "playwright";
 import * as fs from "fs";
 
 interface ImageData {
@@ -17,50 +17,6 @@ function getPexelsFeaturedUploadsUrl(): string {
   }
 
   return pexelsUrl;
-}
-
-async function findLoadMoreButton(
-  page: Page,
-): Promise<ElementHandle<SVGElement | HTMLElement> | null> {
-  try {
-    const buttons = await page.$$("button");
-
-    for (const button of buttons) {
-      if (await button.isVisible()) {
-        try {
-          const buttonText = await button.evaluate(
-            (element: Element): string => {
-              function getTextContent(el: Element): string {
-                let text =
-                  el.textContent || (el as HTMLElement).innerText || "";
-
-                const children = el.querySelectorAll("*");
-                for (const child of Array.from(children)) {
-                  if (child.textContent) {
-                    text += " " + child.textContent;
-                  }
-                }
-
-                return text.trim().toLowerCase();
-              }
-              return getTextContent(element);
-            },
-          );
-
-          if (buttonText && buttonText.includes("load more")) {
-            return button;
-          }
-        } catch {
-          continue;
-        }
-      }
-    }
-
-    return null;
-  } catch (error) {
-    console.error(`Error finding load more button: ${error}`);
-    return null;
-  }
 }
 
 async function getImageLinksPlaywright(url: string): Promise<string[]> {
@@ -82,7 +38,7 @@ async function getImageLinksPlaywright(url: string): Promise<string[]> {
     const launchStart = Date.now();
     browser = await chromium.launch({
       headless: true,
-      timeout: 120000,
+      timeout: 8000,
       args: [
         "--disable-gpu",
         "--disable-blink-features=AutomationControlled",
@@ -128,80 +84,63 @@ async function getImageLinksPlaywright(url: string): Promise<string[]> {
       throw pageError;
     }
 
-    console.log("Fetching URL with Playwright...");
-    await page.goto(url, {
-      waitUntil: "domcontentloaded",
-      timeout: 60000,
-    });
-
-    await page.waitForTimeout(7500);
-
-    const maxClicks = 5;
-    let clickCount = 0;
-    let triedFinding = false;
-
-    while (clickCount < maxClicks) {
-      const loadMoreButton = await findLoadMoreButton(page);
-
-      if (loadMoreButton && (await loadMoreButton.isVisible())) {
-        try {
-          console.log(
-            `Found Load More button, clicking... (attempt ${clickCount + 1})`,
-          );
-          clickCount++;
-          await loadMoreButton.click();
-
-          await page.waitForTimeout(2000);
-        } catch (error) {
-          console.error(`Error clicking button: ${error}`);
-          break;
-        }
-      } else {
-        console.log("No Load More button left to click.");
-        if (!triedFinding) {
-          await page.waitForTimeout(5000);
-          triedFinding = true;
-        } else {
-          break;
-        }
-      }
-    }
-
-    console.log(
-      `Finished clicking Load More buttons. Total clicks: ${clickCount}`,
+    // Leave time for browser cleanup, S3 and CloudFront in the 60s Lambda.
+    const deadline = launchStart + 45000;
+    const remaining = (limit: number) => {
+      const ms = deadline - Date.now();
+      if (ms <= 0) throw new Error("Pexels scrape deadline exceeded");
+      return Math.min(limit, ms);
+    };
+    const photos = page.locator(
+      'article img[src^="https://images.pexels.com/photos/"]',
     );
-
-    await page.waitForTimeout(2000);
-
-    const imgLinks = await page.evaluate((): string[] => {
-      const imgs = Array.from(document.querySelectorAll("img"));
-      const links: string[] = [];
-
-      imgs.forEach((img) => {
-        const src = img.getAttribute("src") || "";
-        if (src.startsWith("https://images.pexels.com/photos/")) {
-          links.push(src);
-        }
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const response = await page.goto(url, {
+        waitUntil: "domcontentloaded",
+        timeout: remaining(10000),
       });
-
-      return links;
-    });
-
-    const processedImgLinks: string[] = [];
-    for (const link of imgLinks) {
-      const processedLink = link.split("?")[0];
-      if (!processedImgLinks.includes(processedLink)) {
-        processedImgLinks.push(processedLink);
+      if (!response?.ok()) {
+        throw new Error(`Pexels navigation failed: HTTP ${response?.status()}`);
+      }
+      try {
+        await photos.first().waitFor({
+          state: "attached",
+          timeout: remaining(8000),
+        });
+        break;
+      } catch (error) {
+        if (attempt === 2 || !(error instanceof errors.TimeoutError)) {
+          throw error;
+        }
+        console.warn("Empty Pexels collection; retrying navigation once");
       }
     }
 
-    return processedImgLinks;
+    const more = page.getByRole("button", { name: /load more/i }).first();
+    for (let click = 0; click < 5; click++) {
+      const count = await photos.count();
+      try {
+        await more.waitFor({ state: "visible", timeout: remaining(3000) });
+      } catch (error) {
+        if (error instanceof errors.TimeoutError) break;
+        throw error;
+      }
+      await more.click({ timeout: remaining(4000) });
+      await photos.nth(count).waitFor({
+        state: "attached",
+        timeout: remaining(6000),
+      });
+    }
+
+    return await photos.evaluateAll((images) => [
+      ...new Set(images.map((img) => img.getAttribute("src")!.split("?")[0])),
+    ]);
   } catch (error) {
     console.error(`An error occurred: ${error}`);
     if (error instanceof Error) {
       console.error(`Error stack: ${error.stack}`);
     }
-    return [];
+    throw error;
   } finally {
     console.log("Cleaning up resources...");
     try {
@@ -255,12 +194,10 @@ async function main(): Promise<void> {
 }
 
 if (require.main === module) {
-  main().catch(console.error);
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
 }
 
-export {
-  getImageLinksPlaywright,
-  getPexelsFeaturedUploadsUrl,
-  saveLinksToJson,
-  findLoadMoreButton,
-};
+export { getImageLinksPlaywright, getPexelsFeaturedUploadsUrl, saveLinksToJson };
