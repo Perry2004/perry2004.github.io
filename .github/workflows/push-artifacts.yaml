@@ -23,15 +23,17 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_IAM_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "yarn"
+          cache: "pnpm"
       - name: Install Dependencies
-        run: yarn install --frozen-lockfile
+        run: pnpm install --frozen-lockfile
       - name: Build Project
-        run: yarn cibuild
+        run: pnpm run cibuild
       - name: Deploy to S3
         run: |
           aws s3 sync ./dist s3://${{ vars.AWS_S3_BUCKET }}/website --delete
