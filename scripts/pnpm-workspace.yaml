@@ -1,0 +1,2 @@
+allowBuilds:
+  aws-lambda-ric: true
